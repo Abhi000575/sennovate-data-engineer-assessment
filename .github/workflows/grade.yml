@@ -1,0 +1,87 @@
+name: Data Engineer Auto-Grader
+
+on: [push, pull_request]
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run automated tests
+        run: python -m pytest -v
+
+      - name: Run end-to-end verification
+        run: |
+          python mock_api.py &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+
+          sleep 2
+
+          echo "First pipeline execution"
+          python pipeline.py
+
+          echo "Second pipeline execution"
+          python pipeline.py
+
+          echo "Verifying database results"
+
+          python -c "
+          import sqlite3
+
+          conn = sqlite3.connect('assets.db')
+
+          count = conn.execute(
+              'SELECT COUNT(*) FROM cloud_assets'
+          ).fetchone()[0]
+
+          assert count == 4, f'Expected 4 unique assets, got {count}'
+
+          print(f'Unique assets verified: {count}')
+
+          records = conn.execute(
+              'SELECT asset_id, risk_score FROM cloud_assets ORDER BY asset_id'
+          ).fetchall()
+
+          expected = [
+              ('ast-101', 92),
+              ('ast-102', 42),
+              ('ast-103', None),
+              ('ast-104', 60)
+          ]
+
+          assert records == expected, f'Unexpected records: {records}'
+
+          blob = ' '.join(
+              str(row[0]) for row in
+              conn.execute('SELECT raw_metadata FROM cloud_assets').fetchall()
+          )
+
+          secrets = [
+              'sk-live-',
+              'alice.admin@acme.com',
+              'bob.ops@beta.io',
+              'tok_secret_xyz123'
+          ]
+
+          for secret in secrets:
+              assert secret not in blob, f'Leaked sensitive data: {secret}'
+
+          print('Database verification PASSED!')
+          print('Secret redaction verification PASSED!')
+
+          conn.close()
+          "
